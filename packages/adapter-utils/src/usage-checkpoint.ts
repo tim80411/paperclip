@@ -10,7 +10,10 @@ const fields = new Set([
   "cacheCreationInputTokens", "cachedInputTokens", "promptTokenCount", "candidatesTokenCount", "cachedContentTokenCount",
   "reasoning", "cacheRead", "cacheWrite", "prompt", "candidates", "totalTokenCount", "total_tokens", "toolUsePromptTokenCount", "messages",
   "thoughtsTokenCount", "inputTokens", "totalTokens", "cached", "thoughts", "total_cost_usd", "cost_usd", "costUSD", "costUsd",
+  "model_usage_since_last_result",
 ]);
+/** Per-model ledgers are keyed by model name, which no field list can name. */
+const modelKeyedFields = new Set(["modelUsage", "model_usage_since_last_result"]);
 const stringFields = new Set(["type", "subtype", "role", "id", "session_id", "sessionID", "thread_id", "model", "modelID", "providerID"]);
 function project(value: unknown, depth = 0, field = ""): unknown {
   if (depth > 8) return undefined;
@@ -21,7 +24,7 @@ function project(value: unknown, depth = 0, field = ""): unknown {
   if (Array.isArray(value)) return value.slice(0, 500).map(item => project(item, depth + 1));
   if (!value || typeof value !== "object") return undefined;
   return Object.fromEntries(Object.entries(value).filter(([key]) => fields.has(key))
-    .map(([key, entry]) => [key, key === "modelUsage" && entry && typeof entry === "object"
+    .map(([key, entry]) => [key, modelKeyedFields.has(key) && entry && typeof entry === "object"
       ? Object.fromEntries(Object.entries(entry).map(([model, usage]) => [model.slice(0, 250), project(usage, depth + 1)]))
       : project(entry, depth + 1, key)]));
 }

@@ -73,6 +73,7 @@ import {
 import {
   claudeModelUsageTotals,
   claudeModelReceipts,
+  claudeResultModelUsage,
   parseClaudeStreamJson, createClaudeStreamParser,
   describeClaudeFailure,
   detectClaudeLoginRequired,
@@ -999,13 +1000,16 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         });
       }
 
-      const consumeAccounting = createClaudeStreamParser();
+      const resumedSession = Boolean(resumeSessionId);
+      const consumeAccounting = createClaudeStreamParser({ resumedSession });
       const accountingLog = createUsageCheckpointLog(onLog, ctx.onUsage, stdout => {
         const parsed = consumeAccounting(stdout);
-        return { usage: parsed.usage ?? undefined, usageBasis: "per_run", costUsd: parsed.costUsd,
+        const runModelUsage = claudeResultModelUsage(parsed.resultJson).modelUsage;
+        return { usage: parsed.usage ?? undefined, usageBasis: parsed.usageBasis, costUsd: parsed.costUsd,
           provider: "anthropic", biller: isBedrockAuth(effectiveEnv) ? "aws_bedrock" : "anthropic",
-          billingType, model: Object.keys(parseObject(parsed.resultJson?.modelUsage)).length > 1 ? "mixed" : parsed.model || model,
-            usageByModel: claudeModelReceipts(parsed.resultJson?.modelUsage), complete: parsed.resultJson !== null };
+          billingType, model: Object.keys(parseObject(runModelUsage)).length > 1 ? "mixed" : parsed.model || model,
+            usageByModel: parsed.usageBasis === "per_run" ? claudeModelReceipts(runModelUsage) : undefined,
+            complete: parsed.resultJson !== null };
       });
       const proc = await runAdapterExecutionTargetProcess(runId, runtimeExecutionTarget, command, args, {
         onProcessStopped: providerStop.beginInvocation(),
@@ -1027,9 +1031,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       });
       await accountingLog.flush();
 
-      const parsedStream = parseClaudeStreamJson(proc.stdout);
+      const parsedStream = parseClaudeStreamJson(proc.stdout, { resumedSession });
       const parsed = parsedStream.resultJson ?? parseJson(proc.stdout);
-      return { proc, parsedStream, parsed };
+      return { proc, parsedStream, parsed, resumedSession };
     };
 
     const toAdapterResult = (
@@ -1037,10 +1041,16 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         proc: RunProcessResult;
         parsedStream: ReturnType<typeof parseClaudeStreamJson>;
         parsed: Record<string, unknown> | null;
+        resumedSession: boolean;
       },
       opts: { fallbackSessionId: string | null; clearSessionOnMissingSession?: boolean },
     ): AdapterExecutionResult => {
       const { proc, parsedStream, parsed } = attempt;
+      // Attribution follows the ledger the totals came from; session-total
+      // per-model receipts cannot be recorded against this run.
+      const streamModelUsage = claudeResultModelUsage(parsedStream.resultJson).modelUsage;
+      const streamModel = Object.keys(parseObject(streamModelUsage)).length > 1 ? "mixed" : parsedStream.model || model;
+      const streamUsageByModel = parsedStream.usageBasis === "per_run" ? claudeModelReceipts(streamModelUsage) : undefined;
       const loginMeta = detectClaudeLoginRequired({
         parsed,
         stdout: proc.stdout,
@@ -1060,11 +1070,11 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           timedOut: true,
           usageComplete: parsedStream.resultJson !== null,
           usage: parsedStream.usage ?? undefined,
-          usageBasis: "per_run",
+          usageBasis: parsedStream.usageBasis,
           provider: "anthropic",
           biller: isBedrockAuth(effectiveEnv) ? "aws_bedrock" : "anthropic",
-          model: Object.keys(parseObject(parsedStream.resultJson?.modelUsage)).length > 1 ? "mixed" : parsedStream.model || model,
-          usageByModel: claudeModelReceipts(parsedStream.resultJson?.modelUsage),
+          model: streamModel,
+          usageByModel: streamUsageByModel,
           billingType,
           costUsd: parsedStream.costUsd,
           errorMessage: `Timed out after ${timeoutSec}s`,
@@ -1130,11 +1140,11 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           timedOut: false,
           usageComplete: parsedStream.resultJson !== null,
           usage: parsedStream.usage ?? undefined,
-          usageBasis: "per_run",
+          usageBasis: parsedStream.usageBasis,
           provider: "anthropic",
           biller: isBedrockAuth(effectiveEnv) ? "aws_bedrock" : "anthropic",
-          model: Object.keys(parseObject(parsedStream.resultJson?.modelUsage)).length > 1 ? "mixed" : parsedStream.model || model,
-          usageByModel: claudeModelReceipts(parsedStream.resultJson?.modelUsage),
+          model: streamModel,
+          usageByModel: streamUsageByModel,
           billingType,
           costUsd: parsedStream.costUsd,
           errorMessage: fallbackErrorMessage,
@@ -1161,7 +1171,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         };
       }
 
-      const fallbackModelUsageTotals = parsedStream.usage ? null : claudeModelUsageTotals(parsed.modelUsage);
+      const parsedRunUsage = claudeResultModelUsage(parsed);
+      const fallbackModelUsageTotals = parsedStream.usage ? null : claudeModelUsageTotals(parsedRunUsage.modelUsage);
       const usage =
         parsedStream.usage ??
         fallbackModelUsageTotals ??
@@ -1176,7 +1187,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       const usageBasis = parsedStream.usage
         ? parsedStream.usageBasis
         : fallbackModelUsageTotals
-        ? ("per_run" as const)
+        ? (attempt.resumedSession && !parsedRunUsage.perProcess ? ("session_cumulative" as const) : ("per_run" as const))
         : null;
 
       const rawResolvedSessionId =
@@ -1322,14 +1333,14 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         retryNotBefore: transientRetryNotBefore ? transientRetryNotBefore.toISOString() : null,
         errorMeta,
         usage,
-        usageByModel: claudeModelReceipts(parsed.modelUsage),
+        usageByModel: usageBasis === "per_run" ? claudeModelReceipts(parsedRunUsage.modelUsage) : undefined,
         ...(usageBasis ? { usageBasis } : {}),
         sessionId: resolvedSessionId,
         sessionParams: resolvedSessionParams,
         sessionDisplayId: resolvedSessionId,
         provider: "anthropic",
         biller: isBedrockAuth(effectiveEnv) ? "aws_bedrock" : "anthropic",
-        model: Object.keys(parseObject(parsed.modelUsage)).length > 1 ? "mixed" : parsedStream.model || asString(parsed.model, model),
+        model: Object.keys(parseObject(parsedRunUsage.modelUsage)).length > 1 ? "mixed" : parsedStream.model || asString(parsed.model, model),
         billingType,
         costUsd: parsedStream.costUsd,
         resultJson: mergedResultJson,

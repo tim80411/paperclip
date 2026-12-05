@@ -1479,10 +1479,11 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           }
         };
 
-        const consumeAccounting = createCodexJsonlParser();
+        const resumedSession = Boolean(resumeSessionId);
+        const consumeAccounting = createCodexJsonlParser({ resumedSession });
         const accountingLog = createUsageCheckpointLog(onLog, ctx.onUsage, stdout => {
           const parsed = consumeAccounting(stdout);
-          return { usage: parsed.usageReported ? parsed.usage : undefined, costStatus: parsed.usageComplete ? undefined : "unpriced", usageBasis: "per_run", provider: "openai", biller, billingType, model, pricingContext, costUsd: null, complete: parsed.usageComplete };
+          return { usage: parsed.usageReported ? parsed.usage : undefined, costStatus: parsed.usageComplete ? undefined : "unpriced", usageBasis: parsed.usageBasis, provider: "openai", biller, billingType, model, pricingContext, costUsd: null, complete: parsed.usageComplete };
         });
         try {
           const proc = await runAdapterExecutionTargetProcess(runId, runtimeExecutionTarget, command, args, {
@@ -1516,7 +1517,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
               stderr: cleanedStderr,
             },
             rawStderr: proc.stderr,
-            parsed: parseCodexJsonl(proc.stdout),
+            parsed: parseCodexJsonl(proc.stdout, { resumedSession }),
             pricingContext,
             monitor: monitorFired
               ? {
@@ -1598,7 +1599,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
             usageComplete: attempt.parsed.usageComplete,
             costStatus: attempt.parsed.usageComplete ? undefined : "unpriced",
             usage: attempt.parsed.usageReported ? attempt.parsed.usage : undefined,
-            usageBasis: "per_run",
+            usageBasis: attempt.parsed.usageBasis,
             provider: "openai",
             biller,
             model,
