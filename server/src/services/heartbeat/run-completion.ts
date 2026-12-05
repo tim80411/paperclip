@@ -45,7 +45,9 @@ import { findRetryableWorkspaceStorageSetupCode, findWorkspaceProviderFailure, W
 import { isRunnerRevisionMismatch, RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISION_MISMATCH_RETRY } from "../runner-revision-mismatch.js";
 import { readPluginTaskError } from "../environment-task-runtime.js";
 import { isStorageUnavailableError, STORAGE_CREDENTIALS_REJECTED_MESSAGE, STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_EXHAUSTED_MESSAGE, STORAGE_UNAVAILABLE_MESSAGE, STORAGE_UNAVAILABLE_RETRY, storageUnavailableHeldMessage, storageUnavailableMessage } from "../../storage/storage-unavailable.js";
-import { type RunSessionOutcome, resolveNextSessionState, normalizeUsageTotals, resolveCacheAdjustedCostUsd, resolveLedgerBiller, resolveLedgerCostStatus, normalizeLedgerBillingType } from "./run-state.js";
+import { type RunCostFields, type RunSessionOutcome, type UsageTotals, resolveNextSessionState, normalizeUsageTotals, resolveCacheAdjustedCostUsd, resolveLedgerBiller, resolveLedgerCostStatus, normalizeLedgerBillingType } from "./run-state.js";
+import { priceAnthropicReceipt } from "../anthropic-pricing.js";
+import { priceCodexReceipt } from "../codex-pricing.js";
 import { readGitConnectionFailure } from "../git-connection-failure.js";
 import { CONFIGURATION_INCOMPLETE_FAILURE_CODE, ConfigurationIncompleteFailure } from "./run-preparation.js";
 import { isWorkspaceValidationFailedRun, isWorkspaceValidationFailure, attachPaperclipSessionMetadataToSessionParams } from "./workspaces.js";
@@ -423,6 +425,26 @@ function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
 
+/** A session-cumulative report converted to this run's share. Money takes the
+ * same delta as the tokens; per-model receipts are session totals too, so they
+ * are dropped rather than recorded against one run. A delta with no provider
+ * price gets the reviewed rate-card estimate a per-run receipt would get
+ * (metered API billing only), instead of becoming unpriced usage. */
+function sessionDeltaAccountingResult(
+  result: AdapterExecutionResult,
+  cost: RunCostFields,
+  usage: UsageTotals | null,
+): AdapterExecutionResult {
+  const delta: AdapterExecutionResult = { ...result, ...cost, usageByModel: undefined };
+  if (cost.costUsd != null || cost.costUsdExact != null || cost.cacheAdjustedCostUsd != null || !usage) return delta;
+  const priced = priceAnthropicReceipt(priceCodexReceipt({
+    provider: result.provider, biller: result.biller, model: result.model, billingType: result.billingType,
+    pricingContext: result.pricingContext, usage, usageBasis: "per_run", complete: result.usageComplete !== false,
+  }));
+  return priced.costUsdExact == null ? delta
+    : { ...delta, costUsdExact: priced.costUsdExact, costStatus: priced.costStatus, pricingProvenance: priced.pricingProvenance };
+}
+
 // Keep the watchdog's closed cause and timings so the run and its failure
 // report show whether renewal stalled in the database or the event loop.
 function controllerLeaseLossEvidence(reason: unknown) {
@@ -544,15 +566,27 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       previousLegacySessionId: runtimeForAdapter.sessionId,
     });
     const rawUsage = normalizeUsageTotals(adapterResult.usage);
+    const sessionCumulativeUsage = adapterResult.usageBasis === "session_cumulative";
+    const rawCost: RunCostFields = {
+      costUsd: adapterResult.costUsd ?? null,
+      costUsdExact: adapterResult.costUsdExact ?? null,
+      cacheAdjustedCostUsd: adapterResult.cacheAdjustedCostUsd ?? null,
+    };
     const sessionUsageResolution = await resolveNormalizedUsageForSession({
       agentId: agent.id,
       runId: run.id,
       sessionId:
         nextSessionState.displayId ?? nextSessionState.legacySessionId,
       rawUsage,
+      rawCost,
       usageBasis: adapterResult.usageBasis ?? null,
     });
     const normalizedUsage = sessionUsageResolution.normalizedUsage;
+    // The money, model receipts and price recorded for this run. Only a
+    // session-cumulative report with a baseline differs from the adapter's.
+    const accountingResult = sessionUsageResolution.derivedFromSessionTotals
+      ? sessionDeltaAccountingResult(adapterResult, sessionUsageResolution.normalizedCost ?? rawCost, normalizedUsage)
+      : adapterResult;
     const runErrorMessage =
       outcome === "cancelled"
         ? redactCurrentUserText(withoutSqlStatementText(latestRun?.error ?? adapterResult.errorMessage ?? "Cancelled"), currentUserRedactionOptions)
@@ -662,14 +696,16 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             ? "timed_out"
             : "failed";
 
-    const cacheAdjustedCostUsd = adapterResult.costUsdExact != null && adapterResult.cacheAdjustedCostUsd == null
-      ? null : resolveCacheAdjustedCostUsd(adapterResult);
+    const cacheAdjustedCostUsd = accountingResult.costUsdExact != null && accountingResult.cacheAdjustedCostUsd == null
+      ? null : resolveCacheAdjustedCostUsd(accountingResult);
     const usageJson: Record<string, unknown> = {
       accountingReceiptReady: adapterResult.usageComplete !== false,
-      costUsdExact: adapterResult.costUsdExact ?? null,
+      costUsdExact: accountingResult.costUsdExact ?? null,
       providerRequestId: adapterResult.providerRequestId ?? null,
       ...(normalizedUsage ?? {}),
-      ...(adapterResult.usageByModel ? { usageByModel: adapterResult.usageByModel } : {}),
+      ...(accountingResult.usageByModel ? { usageByModel: accountingResult.usageByModel } : {}),
+      // Explicit null: a usage receipt may already have saved session totals.
+      ...(sessionUsageResolution.derivedFromSessionTotals ? { usageByModel: null } : {}),
       ...(rawUsage
         ? {
             rawInputTokens: rawUsage.inputTokens,
@@ -678,11 +714,22 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             rawOutputTokens: rawUsage.outputTokens,
           }
         : {}),
+      // The next run of the session measures its money from these totals.
+      ...(sessionCumulativeUsage
+        ? {
+            rawCostUsd: rawCost.costUsd,
+            rawCostUsdExact: rawCost.costUsdExact,
+            rawCacheAdjustedCostUsd: rawCost.cacheAdjustedCostUsd,
+          }
+        : {}),
       ...(sessionUsageResolution.derivedFromSessionTotals
         ? { usageSource: "session_delta" }
         : adapterResult.usageBasis === "per_run"
           ? { usageSource: "per_run" }
-          : {}),
+          // No baseline to measure from: the totals stand, labelled as such.
+          : sessionCumulativeUsage
+            ? { usageSource: "session_cumulative" }
+            : {}),
       ...((nextSessionState.displayId ??
       nextSessionState.legacySessionId)
         ? {
@@ -705,15 +752,15 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         readNonEmptyString(adapterResult.provider) ?? "unknown",
       biller: resolveLedgerBiller(adapterResult),
       model: readNonEmptyString(adapterResult.model) ?? "unknown",
-      ...(adapterResult.costUsd != null
-        ? { costUsd: adapterResult.costUsd }
+      ...(accountingResult.costUsd != null
+        ? { costUsd: accountingResult.costUsd }
         : {}),
       ...(cacheAdjustedCostUsd != null
         ? { cacheAdjustedCostUsd }
         : {}),
-      pricingProvenance: adapterResult.pricingProvenance,
-      costStatus: adapterResult.costStatus ?? resolveLedgerCostStatus({
-        costUsd: cacheAdjustedCostUsd ?? (adapterResult.costUsdExact != null ? Number(adapterResult.costUsdExact) : null),
+      pricingProvenance: accountingResult.pricingProvenance,
+      costStatus: accountingResult.costStatus ?? resolveLedgerCostStatus({
+        costUsd: cacheAdjustedCostUsd ?? (accountingResult.costUsdExact != null ? Number(accountingResult.costUsdExact) : null),
         billingType: normalizeLedgerBillingType(adapterResult.billingType),
         inputTokens: normalizedUsage?.inputTokens ?? 0,
         cachedInputTokens: normalizedUsage?.cachedInputTokens ?? 0,
