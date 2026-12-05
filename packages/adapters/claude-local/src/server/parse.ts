@@ -63,12 +63,35 @@ export function claudeModelReceipts(modelUsage: unknown) {
   return receipts.every((part) => part !== null) ? receipts : undefined;
 }
 
-export function parseClaudeStreamJson(stdout: string) {
-  return createClaudeStreamParser()(stdout);
+/**
+ * The per-model ledger that covers only this CLI process. On `--resume`,
+ * `modelUsage` and `total_cost_usd` continue from the totals the session's
+ * transcript saved (when it saved any), so they can be session totals rather
+ * than this run's spend. The CLI also reports `model_usage_since_last_result`:
+ * the calls this process counted since its previous result, which it documents
+ * as the field to sum across a conversation's results. Use it whenever every
+ * entry carries a price; otherwise fall back to `modelUsage`.
+ */
+export function claudeResultModelUsage(result: unknown): { modelUsage: unknown; perProcess: boolean } {
+  const parsed = parseObject(result);
+  const sinceLastResult = parseObject(parsed.model_usage_since_last_result);
+  const entries = Object.values(sinceLastResult).map((entry) => parseObject(entry));
+  const priced = entries.length > 0 && entries.every((entry) =>
+    typeof entry.costUSD === "number" && Number.isFinite(entry.costUSD) && entry.costUSD >= 0);
+  return priced ? { modelUsage: sinceLastResult, perProcess: true } : { modelUsage: parsed.modelUsage, perProcess: false };
+}
+
+export interface ClaudeStreamParserOptions {
+  /** The CLI was started with `--resume`; result totals may span the session. */
+  resumedSession?: boolean;
+}
+
+export function parseClaudeStreamJson(stdout: string, options: ClaudeStreamParserOptions = {}) {
+  return createClaudeStreamParser(options)(stdout);
 }
 
 /** Consume complete JSONL records once, retaining protocol accounting state. */
-export function createClaudeStreamParser() {
+export function createClaudeStreamParser(options: ClaudeStreamParserOptions = {}) {
   let sessionId: string | null = null;
   let model = "";
   let finalResult: Record<string, unknown> | null = null;
@@ -148,14 +171,18 @@ export function createClaudeStreamParser() {
       };
     }
 
-    const modelUsageTotals = claudeModelUsageTotals(finalResult.modelUsage);
+    const runModelUsage = claudeResultModelUsage(finalResult);
+    const modelUsageTotals = claudeModelUsageTotals(runModelUsage.modelUsage);
     const usageObj = parseObject(finalResult.usage);
     const usage: UsageSummary = modelUsageTotals ?? {
       inputTokens: asNumber(usageObj.input_tokens, 0) + asNumber(usageObj.cache_creation_input_tokens, 0),
       cachedInputTokens: asNumber(usageObj.cache_read_input_tokens, 0),
       outputTokens: asNumber(usageObj.output_tokens, 0),
     };
-    const costRaw = finalResult.total_cost_usd;
+    const costRaw = runModelUsage.perProcess
+      ? Object.values(parseObject(runModelUsage.modelUsage))
+        .reduce<number>((sum, entry) => sum + asNumber(parseObject(entry).costUSD, 0), 0)
+      : finalResult.total_cost_usd;
     const costUsd = typeof costRaw === "number" && Number.isFinite(costRaw) ? costRaw : null;
     const summary = asString(finalResult.result, assistantTexts.join("\n\n")).trim();
 
@@ -164,9 +191,12 @@ export function createClaudeStreamParser() {
       model,
       costUsd,
       usage,
-      // modelUsage covers exactly this CLI invocation, so mark it per-run to
-      // keep the server from applying its session-cumulative delta heuristic.
-      usageBasis: "per_run" as const,
+      // The per-process ledger covers exactly this CLI invocation. Without it,
+      // a resumed session's result totals are session totals, so declare them
+      // cumulative and let the server measure this run's share.
+      usageBasis: options.resumedSession && !runModelUsage.perProcess
+        ? ("session_cumulative" as const)
+        : ("per_run" as const),
       summary,
       resultJson: finalResult,
       promptBlockedReason,

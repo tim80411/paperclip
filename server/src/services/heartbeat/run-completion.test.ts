@@ -478,6 +478,119 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect(f.deps.finalizeAgentStatus).toHaveBeenCalledWith(f.agent.id, "succeeded", null, expect.any(Object));
   });
 
+  // A resumed CLI session can report running totals for the whole session.
+  // Each run must record only its own share, or every run charges the session
+  // again (CMP-280: 7 runs of one session charged 59.04 USD for 12.89 USD).
+  describe("session-cumulative usage", () => {
+    const earlier = (minutes: number) => new Date(Date.now() - minutes * 60_000);
+    async function priorRun(f: Awaited<ReturnType<typeof fixture>>, minutesAgo: number, usageJson: Record<string, unknown> | null) {
+      await db.insert(heartbeatRuns).values({ companyId: f.run.companyId, agentId: f.agent.id, invocationSource: "assignment",
+        status: "succeeded", runtimeMode: "legacy", sessionIdAfter: "provider-session", createdAt: earlier(minutesAgo), usageJson });
+    }
+    const cumulative = (patch: Partial<CompleteHeartbeatRunInput["adapterResult"]> = {}): CompleteHeartbeatRunInput["adapterResult"] => ({
+      exitCode: 0, signal: null, timedOut: false, sessionId: "provider-session", sessionParams: { sessionId: "provider-session" },
+      usage: { inputTokens: 1000, cachedInputTokens: 125, outputTokens: 100 }, usageBasis: "session_cumulative",
+      costUsd: 3.75, provider: "anthropic", biller: "anthropic", model: "claude-fable-5-2", billingType: "api",
+      resultJson: { finalResponse: "Resumed." }, ...patch,
+    });
+    const ledger = (runId: string) => db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, runId));
+
+    it("records the run's share of tokens and money against the session's previous totals", async () => {
+      const f = await fixture();
+      // The session's first run is fresh, so its per-run totals are the session totals.
+      await priorRun(f, 10, { inputTokens: 800, cachedInputTokens: 100, outputTokens: 80, costUsd: 2.5, usageSource: "per_run",
+        rawInputTokens: 800, rawCachedInputTokens: 100, rawOutputTokens: 80 });
+      f.input.adapterResult = cumulative({ usageByModel: [{ model: "claude-fable-5-2", usage: { inputTokens: 1000, cachedInputTokens: 125, outputTokens: 100 }, costUsd: 3.75 }] });
+      await f.completion.completeRun(f.input);
+      const saved = await read(f.run.id);
+      expect(saved.usageJson).toMatchObject({ inputTokens: 200, cachedInputTokens: 25, outputTokens: 20, costUsd: 1.25,
+        cacheAdjustedCostUsd: 1.25, usageSource: "session_delta", usageByModel: null,
+        rawInputTokens: 1000, rawCachedInputTokens: 125, rawOutputTokens: 100, rawCostUsd: 3.75, rawCostUsdExact: null });
+      expect((await ledger(f.run.id)).map(event => [event.costCents, event.outputTokens])).toEqual([[125, 20]]);
+    });
+
+    it("measures money from the previous run's saved totals, not its recorded share", async () => {
+      const f = await fixture();
+      await priorRun(f, 20, { inputTokens: 800, cachedInputTokens: 100, outputTokens: 80, costUsd: 2.5,
+        rawInputTokens: 800, rawCachedInputTokens: 100, rawOutputTokens: 80 });
+      await priorRun(f, 10, { inputTokens: 200, cachedInputTokens: 25, outputTokens: 20, costUsd: 1.25, usageSource: "session_delta",
+        rawInputTokens: 1000, rawCachedInputTokens: 125, rawOutputTokens: 100, rawCostUsd: 3.75, rawCostUsdExact: null, rawCacheAdjustedCostUsd: null });
+      f.input.adapterResult = cumulative({ usage: { inputTokens: 1300, cachedInputTokens: 150, outputTokens: 130 }, costUsd: 5.5 });
+      await f.completion.completeRun(f.input);
+      expect((await read(f.run.id)).usageJson).toMatchObject({ inputTokens: 300, cachedInputTokens: 25, outputTokens: 30,
+        costUsd: 1.75, usageSource: "session_delta", rawCostUsd: 5.5 });
+      expect((await ledger(f.run.id)).map(event => event.costCents)).toEqual([175]);
+    });
+
+    it("treats totals below the previous ones as a counter reset and keeps them", async () => {
+      const f = await fixture();
+      await priorRun(f, 10, { inputTokens: 800, cachedInputTokens: 100, outputTokens: 80, costUsd: 2.5,
+        rawInputTokens: 800, rawCachedInputTokens: 100, rawOutputTokens: 80 });
+      f.input.adapterResult = cumulative({ usage: { inputTokens: 300, cachedInputTokens: 40, outputTokens: 30 }, costUsd: 0.4 });
+      await f.completion.completeRun(f.input);
+      expect((await read(f.run.id)).usageJson).toMatchObject({ inputTokens: 300, cachedInputTokens: 40, outputTokens: 30,
+        costUsd: 0.4, usageSource: "session_delta" });
+      expect((await ledger(f.run.id)).map(event => event.costCents)).toEqual([40]);
+    });
+
+    it("skips a later run that recorded no usage when choosing the baseline", async () => {
+      const f = await fixture();
+      await priorRun(f, 20, { inputTokens: 800, cachedInputTokens: 100, outputTokens: 80, costUsd: 2.5,
+        rawInputTokens: 800, rawCachedInputTokens: 100, rawOutputTokens: 80 });
+      // Stopped before the provider answered: no session total to measure from.
+      await priorRun(f, 10, { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 });
+      await priorRun(f, 5, null);
+      f.input.adapterResult = cumulative();
+      await f.completion.completeRun(f.input);
+      expect((await read(f.run.id)).usageJson).toMatchObject({ inputTokens: 200, cachedInputTokens: 25, outputTokens: 20,
+        costUsd: 1.25, usageSource: "session_delta" });
+    });
+
+    it("keeps and labels the totals when the session has no earlier usage to measure from", async () => {
+      const f = await fixture();
+      f.input.adapterResult = cumulative();
+      await f.completion.completeRun(f.input);
+      expect((await read(f.run.id)).usageJson).toMatchObject({ inputTokens: 1000, cachedInputTokens: 125, outputTokens: 100,
+        costUsd: 3.75, usageSource: "session_cumulative", rawCostUsd: 3.75 });
+      expect((await ledger(f.run.id)).map(event => event.costCents)).toEqual([375]);
+    });
+
+    it("prices an unpriced metered delta from the rate card and leaves subscription usage free", async () => {
+      const metered = await fixture();
+      await priorRun(metered, 10, { inputTokens: 4000, cachedInputTokens: 16000, outputTokens: 1500, provider: "openai",
+        rawInputTokens: 4000, rawCachedInputTokens: 16000, rawOutputTokens: 1500 });
+      const codex = { usage: { inputTokens: 5000, cachedInputTokens: 20000, outputTokens: 2000 }, costUsd: null,
+        provider: "openai", biller: "openai", model: "gpt-6.1-sol" } as const;
+      metered.input.adapterResult = cumulative({ ...codex, billingType: "api" });
+      await metered.completion.completeRun(metered.input);
+      expect((await read(metered.run.id)).usageJson).toMatchObject({ inputTokens: 1000, cachedInputTokens: 4000, outputTokens: 500,
+        costUsdExact: "0.007400000", costStatus: "estimated", pricingProvenance: { source: "rate_card" }, usageSource: "session_delta" });
+      expect((await read(metered.run.id)).usageJson).not.toHaveProperty("costUsd");
+      expect((await ledger(metered.run.id)).map(event => [event.costCents, event.costStatus])).toEqual([[0.74, "estimated"]]);
+
+      const subscription = await fixture({}, "SUB");
+      await priorRun(subscription, 10, { inputTokens: 4000, cachedInputTokens: 16000, outputTokens: 1500,
+        rawInputTokens: 4000, rawCachedInputTokens: 16000, rawOutputTokens: 1500 });
+      subscription.input.adapterResult = cumulative({ ...codex, billingType: "subscription" });
+      await subscription.completion.completeRun(subscription.input);
+      expect((await read(subscription.run.id)).usageJson).toMatchObject({ inputTokens: 1000, cachedInputTokens: 4000, outputTokens: 500,
+        costUsdExact: null, costStatus: "reported", usageSource: "session_delta" });
+      expect((await ledger(subscription.run.id)).map(event => [event.costCents, event.outputTokens])).toEqual([[0, 500]]);
+    });
+
+    it("leaves per-run usage of a reused session unchanged", async () => {
+      const f = await fixture();
+      await priorRun(f, 10, { inputTokens: 800, cachedInputTokens: 100, outputTokens: 80, costUsd: 2.5,
+        rawInputTokens: 800, rawCachedInputTokens: 100, rawOutputTokens: 80 });
+      f.input.adapterResult = cumulative({ usageBasis: "per_run" });
+      await f.completion.completeRun(f.input);
+      const usageJson = (await read(f.run.id)).usageJson;
+      expect(usageJson).toMatchObject({ inputTokens: 1000, cachedInputTokens: 125, outputTokens: 100, costUsd: 3.75, usageSource: "per_run" });
+      expect(Object.keys(usageJson ?? {}).filter(key => key.startsWith("rawCost") || key === "rawCacheAdjustedCostUsd")).toEqual([]);
+      expect((await ledger(f.run.id)).map(event => event.costCents)).toEqual([375]);
+    });
+  });
+
   // A chat turn can finish while its task keeps waiting: a resubmitted hire
   // approval, an execution stage or a dependency blocker holds the status.
   // The accepted final answer must still reach the conversation. Only a card
