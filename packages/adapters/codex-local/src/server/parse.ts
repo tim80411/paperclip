@@ -34,12 +34,17 @@ export type CodexAuthRefreshFailureClass =
   | "refresh_token_expired"
   | "refresh_token_invalidated";
 
-export function parseCodexJsonl(stdout: string) {
-  return createCodexJsonlParser()(stdout);
+export interface CodexJsonlParserOptions {
+  /** `codex exec resume`: reported usage is the thread's running total. */
+  resumedSession?: boolean;
+}
+
+export function parseCodexJsonl(stdout: string, options: CodexJsonlParserOptions = {}) {
+  return createCodexJsonlParser(options)(stdout);
 }
 
 /** Consume complete JSONL records once, retaining protocol accounting state. */
-export function createCodexJsonlParser() {
+export function createCodexJsonlParser(options: CodexJsonlParserOptions = {}) {
   let sessionId: string | null = null;
   let finalMessage: string | null = null;
   let errorMessage: string | null = null;
@@ -110,7 +115,9 @@ export function createCodexJsonlParser() {
       summary: finalMessage?.trim() ?? "",
       // Codex includes cache hits in input_tokens; Paperclip stores them separately.
       usage: { ...usage, inputTokens: Math.max(0, usage.inputTokens - usage.cachedInputTokens) },
-      usageBasis: "per_run" as const,
+      // Codex reports the thread's running token total, which a resumed thread
+      // carries over from its earlier turns; the server measures this run's share.
+      usageBasis: options.resumedSession ? ("session_cumulative" as const) : ("per_run" as const),
       errorMessage,
       sawProtocolEvent,
       sawProtocolTerminalEvent,

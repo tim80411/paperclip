@@ -21,6 +21,9 @@ import type { Db } from "@paperclipai/db";
 import {
   type BillingType,
   type CostStatus,
+  centsToUsd,
+  unitsToCents,
+  usdToUnits,
 } from "@paperclipai/shared";
 import {
   agents,
@@ -428,6 +431,13 @@ export type UsageTotals = {
   outputTokens: number;
 };
 
+/** Provider-reported money for one run, in the shapes adapters report it. */
+export type RunCostFields = {
+  costUsd: number | null;
+  costUsdExact: string | null;
+  cacheAdjustedCostUsd: number | null;
+};
+
 type SessionCompactionDecision = {
   rotate: boolean;
   reason: string | null;
@@ -767,6 +777,58 @@ export function normalizeAdapterRunUsage(
     inputTokens: Math.max(0, inputTokens),
     cachedInputTokens: Math.max(0, cachedInputTokens),
     outputTokens: Math.max(0, outputTokens),
+  };
+}
+
+/** Runs scanned for a session-cumulative baseline; older history is ignored. */
+const SESSION_USAGE_BASELINE_SCAN_LIMIT = 20;
+
+const RAW_COST_KEYS = {
+  costUsd: "rawCostUsd",
+  costUsdExact: "rawCostUsdExact",
+  cacheAdjustedCostUsd: "rawCacheAdjustedCostUsd",
+} as const;
+
+/** A session-cumulative run saves the totals it reported under raw keys; any
+ * other run's reported money is already the session total at that point. */
+function readRawCostFields(usageJson: unknown): RunCostFields {
+  const parsed = parseObject(usageJson);
+  const pick = (key: keyof RunCostFields) => {
+    const rawKey = RAW_COST_KEYS[key];
+    return Object.hasOwn(parsed, rawKey) ? parsed[rawKey] : parsed[key];
+  };
+  const usd = (value: unknown) =>
+    typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+  const exact = pick("costUsdExact");
+  return {
+    costUsd: usd(pick("costUsd")),
+    costUsdExact: typeof exact === "string" && exact.length > 0 ? exact : null,
+    cacheAdjustedCostUsd: usd(pick("cacheAdjustedCostUsd")),
+  };
+}
+
+/** Same rule as token counters: subtract the previous session total, and treat
+ * a smaller total as a reset (the provider started counting again). Without a
+ * previous amount the reported one stands, so unknown is never turned into
+ * zero. Arithmetic is in exact money units. */
+function normalizeAdapterRunCost(current: RunCostFields, previous: RunCostFields): RunCostFields {
+  const delta = (now: number | string | null, before: number | string | null) => {
+    if (now === null || before === null) return null;
+    try {
+      const nowUnits = usdToUnits(now);
+      const beforeUnits = usdToUnits(before);
+      return centsToUsd(unitsToCents(nowUnits >= beforeUnits ? nowUnits - beforeUnits : nowUnits));
+    } catch {
+      return null;
+    }
+  };
+  const costUsd = delta(current.costUsd, previous.costUsd);
+  const costUsdExact = delta(current.costUsdExact, previous.costUsdExact);
+  const cacheAdjustedCostUsd = delta(current.cacheAdjustedCostUsd, previous.cacheAdjustedCostUsd);
+  return {
+    costUsd: costUsd === null ? current.costUsd : Number(costUsd),
+    costUsdExact: costUsdExact ?? current.costUsdExact,
+    cacheAdjustedCostUsd: cacheAdjustedCostUsd === null ? current.cacheAdjustedCostUsd : Number(cacheAdjustedCostUsd),
   };
 }
 
@@ -1294,7 +1356,11 @@ export function createHeartbeatRunState(db: Db) {
       .then((rows) => rows[0] ?? null);
   }
 
-  async function getLatestRunForSession(
+  /** The session baseline is the latest run that recorded usage. A run that
+   * recorded none (stopped before the provider answered, or usage never
+   * reported) carries no session total; the next report still includes its
+   * spend, so measuring from it would charge the whole session again. */
+  async function getLatestRunWithUsageForSession(
     agentId: string,
     sessionId: string,
     opts?: { excludeRunId?: string | null },
@@ -1314,8 +1380,8 @@ export function createHeartbeatRunState(db: Db) {
       .from(heartbeatRuns)
       .where(and(...conditions))
       .orderBy(desc(heartbeatRuns.createdAt))
-      .limit(1)
-      .then((rows) => rows[0] ?? null);
+      .limit(SESSION_USAGE_BASELINE_SCAN_LIMIT)
+      .then((rows) => rows.find((row) => readRawUsageTotals(row.usageJson) !== null) ?? null);
   }
 
   async function getOldestRunForSession(agentId: string, sessionId: string) {
@@ -1341,28 +1407,46 @@ export function createHeartbeatRunState(db: Db) {
     runId: string;
     sessionId: string | null;
     rawUsage: UsageTotals | null;
+    /** Reported money; when given, session totals are delta'd like tokens. */
+    rawCost?: RunCostFields;
     usageBasis?: "per_run" | "session_cumulative" | null;
-  }) {
-    const { agentId, runId, sessionId, rawUsage, usageBasis } = input;
+  }): Promise<{
+    normalizedUsage: UsageTotals | null;
+    previousRawUsage: UsageTotals | null;
+    derivedFromSessionTotals: boolean;
+    normalizedCost?: RunCostFields;
+  }> {
+    const { agentId, runId, sessionId, rawUsage, rawCost, usageBasis } = input;
     // Adapters that declare per-run usage (e.g. the ACPX lane reports each
     // turn's tokens, not session totals) must not be session-delta'd, or
     // consecutive runs would be undercounted.
     if (!sessionId || !rawUsage || usageBasis !== "session_cumulative") {
       return {
         normalizedUsage: rawUsage,
-        previousRawUsage: null as UsageTotals | null,
+        previousRawUsage: null,
         derivedFromSessionTotals: false,
+        ...(rawCost ? { normalizedCost: { ...rawCost } } : {}),
       };
     }
 
-    const previousRun = await getLatestRunForSession(agentId, sessionId, {
+    const previousRun = await getLatestRunWithUsageForSession(agentId, sessionId, {
       excludeRunId: runId,
     });
     const previousRawUsage = readRawUsageTotals(previousRun?.usageJson);
+    const derivedFromSessionTotals = previousRawUsage !== null;
     return {
       normalizedUsage: normalizeAdapterRunUsage(rawUsage, previousRawUsage, usageBasis),
       previousRawUsage,
-      derivedFromSessionTotals: previousRawUsage !== null,
+      derivedFromSessionTotals,
+      // Money follows the same baseline run as the tokens, so a run is never
+      // charged against one baseline and counted against another.
+      ...(rawCost
+        ? {
+            normalizedCost: derivedFromSessionTotals
+              ? normalizeAdapterRunCost(rawCost, readRawCostFields(previousRun?.usageJson))
+              : { ...rawCost },
+          }
+        : {}),
     };
   }
 
