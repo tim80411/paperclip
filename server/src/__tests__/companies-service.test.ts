@@ -173,7 +173,7 @@ describeEmbeddedPostgres("companyService", () => {
       companyId,
       issueId: issue.id,
       kind: "request_confirmation",
-      payload: {},
+      payload: { version: 1, prompt: "confirm?" },
     });
     await db.insert(issueInboxArchives).values({ companyId, issueId: issue.id, userId: "user-1" });
     await db.insert(inboxDismissals).values({ companyId, userId: "user-1", itemKey: "k" });
